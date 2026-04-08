@@ -3,7 +3,7 @@ package utility
 import chisel3._
 import chisel3.util._
 import org.chipsalliance.cde.config.Parameters
-import freechips.rocketchip.diplomacy.{IdRange, LazyModule, LazyModuleImp}
+import freechips.rocketchip.diplomacy.{AddressSet, IdRange, LazyModule, LazyModuleImp}
 import freechips.rocketchip.tilelink.TLAdapterNode
 
 class TLClientsMerger(debug: Boolean)(implicit p: Parameters) extends LazyModule {
@@ -16,7 +16,10 @@ class TLClientsMerger(debug: Boolean)(implicit p: Parameters) extends LazyModule
       val merged = s.v1copy(
         clients = Seq(s.masters.head.v1copy(
           sourceId = IdRange(minId, maxId),
-          visibility = s.masters.flatMap(_.visibility)
+          // Merge visibility as a normalized union. Both duplicated entries and
+          // nested ranges (for example AddressSet.everything plus a bank-filtered
+          // subset) must collapse into a non-overlapping representation.
+          visibility = AddressSet.unify(s.masters.flatMap(_.visibility)).distinct
         ))
       )
       if(debug){
