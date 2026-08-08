@@ -75,42 +75,28 @@ object XSPerfAccumulate extends HasRegularPerfName with XSLogTap {
       val next_counter = WireInit(0.U(64.W)).suggestName(perfName + "Next")
       next_counter := counter + perfCnt
       counter := Mux(perfClean, 0.U, next_counter)
-
       XSPerfPrint(curMod)(perfDump, p"$perfName, $next_counter\n")
-    }
-  }
-
-  def apply(
-    perfNamePrefix: String,
-    perfValid: Bool,
-    perfCntSeq: Seq[Product],
-  )(implicit p: Parameters): Unit = {
-    perfCntSeq.foreach {
-      case (name: String, valid: Bool, value: UInt) =>
-        XSPerfAccumulate(s"${perfNamePrefix}_$name", Mux(perfValid && valid, value, 0.U), XSPerfLevel.VERBOSE)
-      case (name: String, valid: Bool) =>
-        XSPerfAccumulate(s"${perfNamePrefix}_$name", perfValid && valid, XSPerfLevel.VERBOSE)
-      case _ =>
-        throw new Exception("XSPerfAccumulate perfCntSeq must be Seq[(String, Bool)] or [(String, Bool, UInt)]")
     }
   }
 }
 
-object XSPerfPriorityAccumulate {
+object XSPerfSeqAccumulate {
   /**
-   * A utility to generate a sequence of XSPerfAccumulate with priority
+   * A utility to generate a sequence of XSPerfAccumulate with common prefixes
+   *
    * @param perfNamePrefix The prefix of the performance counter names
    * @param perfValid A common valid signal for all performance counters
    * @param perfCntSeq A sequence of (name: String, valid: Bool) or (name: String, valid: Bool, value: UInt)
    * @param perfLevel Logging level of these perf counters
+   * @param withPriority Accumulate only on the first valid counter
    *
    * @example {{{
    *   // accumulate boolean conditions
    *   XSPerfAccumulate("perf_a", valid && cond_a)
-   *   XSPerfAccumulate("perf_b", valid && !cond_a && cond_b)
-   *   XSPerfAccumulate("perf_c", valid && !cond_a && !cond_b && cond_c)
+   *   XSPerfAccumulate("perf_b", valid && cond_b)
+   *   XSPerfAccumulate("perf_c", valid && cond_c)
    *   // becomes:
-   *   XSPerfPriorityAccumulate("perf", valid, Seq(
+   *   XSPerfSeqAccumulate("perf", valid, Seq(
    *     ("a", cond_a),
    *     ("b", cond_b),
    *     ("c", cond_c)
@@ -120,32 +106,47 @@ object XSPerfPriorityAccumulate {
    * @example {{{
    *   // accumulate values with conditions
    *   XSPerfAccumulate("perf_a", Mux(valid && cond_a, value_a, 0.U))
-   *   XSPerfAccumulate("perf_b", Mux(valid && !cond_a && cond_b, value_b, 0.U))
-   *   XSPerfAccumulate("perf_c", Mux(valid && !cond_a && !cond_b && cond_c, value_c, 0.U))
+   *   XSPerfAccumulate("perf_b", Mux(valid && cond_b, value_b, 0.U))
+   *   XSPerfAccumulate("perf_c", Mux(valid && cond_c, value_c, 0.U))
    *   // becomes:
-   *   XSPerfPriorityAccumulate("perf", valid, Seq(
+   *   XSPerfSeqAccumulate("perf", valid, Seq(
    *     ("a", cond_a, value_a),
    *     ("b", cond_b, value_b),
    *     ("c", cond_c, value_c)
    *   ))
    * }}}
+   *
+   * @example {{{
+   *   // accumulate boolean conditions with priority
+   *   XSPerfAccumulate("perf_a", valid && cond_a)
+   *   XSPerfAccumulate("perf_b", valid && !cond_a && cond_b)
+   *   XSPerfAccumulate("perf_c", valid && !cond_a && !cond_b && cond_c)
+   *   // becomes:
+   *   XSPerfPriorityAccumulate("perf", valid, Seq(
+   *     ("a", cond_a),
+   *     ("b", cond_b),
+   *     ("c", cond_c)
+   *   ), withPriority = true)
+   *   // similarly, we can accumulate values with condition and priority
+   * }}}
    */
   def apply(
-      perfNamePrefix: String,
-      perfValid: Bool,
-      perfCntSeq: Seq[Product],
-      perfLevel: XSPerfLevel = XSPerfLevel.VERBOSE
+    perfNamePrefix: String,
+    perfValid: Bool,
+    perfCntSeq: Seq[Product],
+    perfLevel: XSPerfLevel = XSPerfLevel.VERBOSE,
+    withPriority: Boolean = false
   )(implicit p: Parameters): Unit = {
     var previousValid = false.B
     perfCntSeq.foreach {
       case (name: String, valid: Bool, value: UInt) =>
         XSPerfAccumulate(s"${perfNamePrefix}_$name", Mux(perfValid && !previousValid && valid, value, 0.U), perfLevel)
-        previousValid = previousValid || valid
+        if (withPriority) previousValid = previousValid || valid
       case (name: String, valid: Bool) =>
         XSPerfAccumulate(s"${perfNamePrefix}_$name", perfValid && !previousValid && valid, perfLevel)
-        previousValid = previousValid || valid
+        if (withPriority) previousValid = previousValid || valid
       case _ =>
-        throw new Exception("XSPerfPriorityAccumulate perfCntSeq must be Seq[(String, Bool)] or [(String, Bool, UInt)]")
+        throw new Exception("XSPerfSeqAccumulate perfCntSeq must be Seq[(String, Bool)] or [(String, Bool, UInt)]")
     }
   }
 }
@@ -425,6 +426,95 @@ object XSPerfRolling extends HasRegularPerfName {
       val rollingPt = new RollingEntry().apply(xAxisCnt, yAxisCnt)
       rollingTable.log(rollingPt, triggerDB, "", clock, reset)
     }
+  }
+}
+
+/**
+ * Generate a sequence of independent XSPerfRolling counters with a common prefix.
+ *
+ * Each entry in perfCntSeq is either:
+ * - (name, valid): counts 1 when perfValid && valid
+ * - (name, valid, value): counts value when perfValid && valid, otherwise 0
+ */
+object XSPerfSeqRolling {
+  private def foreachPerfCnt(
+    perfNamePrefix: String,
+    perfValid: Bool,
+    perfCntSeq: Seq[Product]
+  )(emit: (String, UInt) => Unit): Unit = {
+    perfCntSeq.foreach {
+      case (name: String, valid: Bool, value: UInt) =>
+        emit(s"${perfNamePrefix}_$name", Mux(perfValid && valid, value, 0.U))
+      case (name: String, valid: Bool) =>
+        emit(s"${perfNamePrefix}_$name", perfValid && valid)
+      case _ =>
+        throw new Exception("XSPerfSeqRolling perfCntSeq must be Seq[(String, Bool)] or Seq[(String, Bool, UInt)]")
+    }
+  }
+
+  /**
+   * Cycle-based rolling mode. A rolling point is logged every granularity cycles.
+   */
+  def apply(
+    perfNamePrefix: String,
+    perfValid: Bool,
+    perfCntSeq: Seq[Product],
+    granularity: Int,
+    clock: Clock,
+    reset: Reset
+  )(implicit p: Parameters): Unit = {
+    foreachPerfCnt(perfNamePrefix, perfValid, perfCntSeq) { case (name, perfCnt) =>
+      XSPerfRolling(name, perfCnt, granularity, clock, reset)
+    }
+  }
+
+  /**
+   * Event-based rolling mode. A rolling point is logged when eventTrigger accumulates to granularity.
+   */
+  def apply(
+    perfNamePrefix: String,
+    perfValid: Bool,
+    perfCntSeq: Seq[Product],
+    eventTrigger: UInt,
+    granularity: Int,
+    clock: Clock,
+    reset: Reset
+  )(implicit p: Parameters): Unit = {
+    foreachPerfCnt(perfNamePrefix, perfValid, perfCntSeq) { case (name, perfCnt) =>
+      XSPerfRolling(name, perfCnt, eventTrigger, granularity, clock, reset)
+    }
+  }
+}
+
+object ArbPerf {
+  def apply(valids: Seq[Bool], readys: Seq[Bool], outRdy: Bool, name: String)(implicit p: Parameters): Unit = {
+    require(valids.size == readys.size)
+    val n = valids.size
+    if (n == 0) {
+      ()
+    } else {
+      XSPerfHistogram(s"${name}ArbConflict", PopCount(valids), VecInit(valids).asUInt.orR, 1, n + 1)
+      val zeroBuckets = (0.until(n * 2).map(x => (0.U, x)) :+ (0.U, n * 2))
+      valids.zip(readys).zipWithIndex.map { case ((v, r), i) =>
+        val w = RegInit(0.U(64.W))
+        when (!v) {
+          w := 0.U
+        }.elsewhen (v && r) {
+          w := 0.U
+        }.elsewhen (v && !r && outRdy) {
+          w := w + 1.U
+        }
+        0.until(n*2).map(x => ((x.U === w && v && r).asUInt, x)) :+ (((w >= (n*2).U && v && r).asUInt, n*2))
+      }.foldLeft(zeroBuckets) { (left, right) =>
+        left.zip(right).map { case (a, b) => (a._1 + b._1, a._2) }
+      }.foreach { case (cnt, time) =>
+        XSPerfAccumulate(s"${name}ArbWaitTime_${time}", cnt)
+      }
+    }
+  }
+
+  def apply[T <: Data](arb: FastArbiterBase[T], name: String)(implicit p: Parameters): Unit = {
+    apply(arb.io.in.map(_.valid), arb.io.in.map(_.ready), arb.io.out.ready, name)
   }
 }
 
